@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows;
 using Microsoft.Win32;
 using NetShift.App.Models;
@@ -17,6 +18,23 @@ namespace NetShift.App.Services;
 
 public static class AdminCommandRouter
 {
+    private const int HideWindow = 0;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AttachConsole(uint processId);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetConsoleWindow();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FreeConsole();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindow(IntPtr windowHandle, int command);
+
     public static bool TryHandle(string[] args)
     {
         if (args.Length == 0 || !args[0].Equals("--admin", StringComparison.Ordinal))
@@ -79,6 +97,17 @@ public static class AdminCommandRouter
                         "$key.SetValue('Revision', ($revision + 1), [Microsoft.Win32.RegistryValueKind]::QWord) }; if ($null -ne $key) { $key.Dispose() }");
                     break;
 
+                case "dns-reset-managed":
+                    RunPowerShell("$profile = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\NetShift\\Dns', $true); " +
+                        "if ($null -ne $profile) { try { if ([int]$profile.GetValue('Enabled', 0) -eq 1) { " +
+                        "$guid = [guid]$profile.GetValue('InterfaceGuid'); " +
+                        LegacyDnsScriptFragments.FindAdapterByGuid +
+                        "if ($null -eq $a) { throw 'Сетевой адаптер из профиля NetShift не найден.' }; " +
+                        "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop; " +
+                        "$revision = [long]$profile.GetValue('Revision', 0); $profile.SetValue('Enabled', 0, [Microsoft.Win32.RegistryValueKind]::DWord); " +
+                        "$profile.SetValue('Revision', ($revision + 1), [Microsoft.Win32.RegistryValueKind]::QWord) } } finally { $profile.Dispose() } }");
+                    break;
+
                 case "dns-legacy-apply":
                     if (args.Length < 3 || !int.TryParse(args[2], out interfaceIndex) || interfaceIndex <= 0)
                         throw new InvalidOperationException("Не удалось определить сетевой интерфейс.");
@@ -107,7 +136,7 @@ public static class AdminCommandRouter
                 case "dns-legacy-restore":
                     RunPowerShell("$ErrorActionPreference='Stop'; $backup=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\NetShift\\LegacyDns',$true); " +
                         "if($null -ne $backup -and [int]$backup.GetValue('Enabled',0) -eq 1){ $guid=[guid]$backup.GetValue('InterfaceGuid'); " +
-                        "$a=Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object {$_.InterfaceGuid -eq $guid} | Select-Object -First 1; " +
+                        LegacyDnsScriptFragments.FindAdapterByGuid +
                         LegacyDnsScriptFragments.RequireAdapterBeforeRestore +
                         "$d4=[string[]]$backup.GetValue('IPv4');$d6=[string[]]$backup.GetValue('IPv6'); " +
                         "$dhcp4=[int]$backup.GetValue('DhcpIPv4',0) -eq 1;$dhcp6=[int]$backup.GetValue('DhcpIPv6',0) -eq 1; " +
@@ -196,6 +225,16 @@ public static class AdminCommandRouter
                     RunZapretStrategyTestSweep(RequireZapretFolder(args[2]), RequireZapretTestProgressPath(args[3]));
                     break;
 
+                case "zapret-autoconnect":
+                    if (args.Length < 7) throw new InvalidOperationException("Не переданы папка zapret, файл статуса, режим выбора, стратегия и режим запуска.");
+                    AutoConnectZapret(RequireZapretFolder(args[2]), RequireZapretTestProgressPath(args[3]), args[4], args[5], args[6]);
+                    break;
+
+                case "zapret-basic-stop":
+                    if (args.Length < 3) throw new InvalidOperationException("Не указана папка zapret.");
+                    StopBasicZapret(RequireZapretFolder(args[2]));
+                    break;
+
                 case "zapret-package-install":
                     if (args.Length < 5) throw new InvalidOperationException("Не переданы архив релиза, версия и контрольная сумма.");
                     InstallPackage(args[2], args[3], args[4]);
@@ -243,23 +282,30 @@ public static class AdminCommandRouter
     private static void StartBatch(string scriptPath)
     {
         var executablePath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(scriptPath)!, "bin", "winws.exe"));
-        if (IsZapretProcessRunning(executablePath)) return;
+        var existingProcess = FindZapretProcess(executablePath);
+        if (existingProcess is not null)
+        {
+            using (existingProcess) _ = HideZapretConsoleWindow(existingProcess.Id);
+            return;
+        }
 
         var startInfo = new ProcessStartInfo("cmd.exe")
         {
+            Arguments = $"/c \"{scriptPath}\"",
             WorkingDirectory = Path.GetDirectoryName(scriptPath)!,
             UseShellExecute = false,
             CreateNoWindow = true
         };
         startInfo.Environment["NO_UPDATE_CHECK"] = "1";
-        startInfo.ArgumentList.Add("/d");
-        startInfo.ArgumentList.Add("/s");
-        startInfo.ArgumentList.Add("/c");
-        startInfo.ArgumentList.Add($"\"\"{scriptPath}\"\"");
         using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Не удалось запустить командный файл.");
         for (var attempt = 0; attempt < 100; attempt++)
         {
-            if (IsZapretProcessRunning(executablePath)) return;
+            var zapretProcess = FindZapretProcess(executablePath);
+            if (zapretProcess is not null)
+            {
+                using (zapretProcess) _ = HideZapretConsoleWindow(zapretProcess.Id);
+                return;
+            }
             if (process.HasExited && attempt > 10) break;
             Thread.Sleep(100);
         }
@@ -267,6 +313,43 @@ public static class AdminCommandRouter
         var exitCode = process.HasExited ? $" Код завершения сценария: {process.ExitCode}." : string.Empty;
         throw new InvalidOperationException("Сценарий завершился, но winws.exe из выбранного пакета не запущен." + exitCode +
             " Проверьте пакет zapret и повторите запуск.");
+    }
+
+    private static Process? FindZapretProcess(string executablePath)
+    {
+        foreach (var process in Process.GetProcessesByName("winws"))
+        {
+            try
+            {
+                var runningPath = process.MainModule?.FileName;
+                if (!string.IsNullOrWhiteSpace(runningPath) &&
+                    Path.GetFullPath(runningPath).Equals(executablePath, StringComparison.OrdinalIgnoreCase))
+                    return process;
+            }
+            catch (System.ComponentModel.Win32Exception) { }
+            catch (InvalidOperationException) { }
+
+            process.Dispose();
+        }
+        return null;
+    }
+
+    private static bool HideZapretConsoleWindow(int processId)
+    {
+        // Flowseal's batch files start winws.exe with `start /min`, which creates a separate console.
+        if (!AttachConsole((uint)processId)) return false;
+        try
+        {
+            var consoleWindow = GetConsoleWindow();
+            if (consoleWindow == IntPtr.Zero) return false;
+
+            _ = ShowWindow(consoleWindow, HideWindow);
+            return true;
+        }
+        finally
+        {
+            _ = FreeConsole();
+        }
     }
 
     private static bool IsZapretProcessRunning(string executablePath)
@@ -427,6 +510,43 @@ public static class AdminCommandRouter
     {
         EnsureServiceBelongsToPackage(folder);
         RunSc(["stop", "zapret"], allowFailure: true);
+    }
+
+    private static string? QueryZapretServiceState()
+    {
+        var query = RunSc(["query", "zapret"], allowFailure: true);
+        if (query.ExitCode != 0) return null;
+        foreach (var state in new[] { "STOP_PENDING", "START_PENDING", "PAUSE_PENDING", "CONTINUE_PENDING", "RUNNING", "PAUSED", "STOPPED" })
+            if (query.Output.Contains(state, StringComparison.OrdinalIgnoreCase)) return state;
+        return null;
+    }
+
+    private static void StopBasicZapret(string folder)
+    {
+        var imagePath = GetZapretServiceImagePath();
+        if (!string.IsNullOrWhiteSpace(imagePath))
+        {
+            if (ServiceBelongsToSelectedOrNetShiftPackage(imagePath, folder))
+            {
+                var serviceState = QueryZapretServiceState();
+                if (serviceState is not null && serviceState != "STOPPED" && serviceState != "STOP_PENDING")
+                {
+                    StopZapretService(folder);
+                    WaitForServiceState("zapret", "STOPPED");
+                }
+                else if (serviceState == "STOP_PENDING")
+                {
+                    WaitForServiceState("zapret", "STOPPED");
+                }
+                SetZapretServiceToDemandIfAutomatic();
+            }
+            else if (QueryZapretServiceState() is not null and not "STOPPED")
+            {
+                throw new InvalidOperationException("Служба zapret запущена из другой папки. NetShift не будет её останавливать.");
+            }
+        }
+
+        StopManualZapretProcesses(folder);
     }
 
     private static void EnsureServiceBelongsToPackage(string folder)
@@ -623,81 +743,83 @@ public static class AdminCommandRouter
         if (Process.Start(startInfo) is null) throw new InvalidOperationException("Не удалось запустить официальный тестовый скрипт.");
     }
 
-    private static void RunZapretStrategyTestSweep(string folder, string progressPath)
+    private static string? RunZapretStrategyTestSweep(
+        string folder,
+        string progressPath,
+        IReadOnlyList<string>? requestedStrategies = null,
+        bool candidateOnly = false)
     {
-        var strategies = Directory.EnumerateFiles(folder, "general*.bat", SearchOption.TopDirectoryOnly)
+        var fullFolder = Path.GetFullPath(folder);
+        var strategies = requestedStrategies?.ToArray() ?? Directory.EnumerateFiles(folder, "general*.bat", SearchOption.TopDirectoryOnly)
             .OrderBy(path => path, Comparer<string>.Create(ZapretStrategyComparer.ComparePaths))
             .ToArray();
         if (strategies.Length == 0) throw new InvalidOperationException("В выбранной папке не найдены стратегии general*.bat.");
+        if (strategies.Any(path => !Path.GetDirectoryName(Path.GetFullPath(path))!.Equals(fullFolder, StringComparison.OrdinalIgnoreCase) ||
+                                   !Path.GetFileName(path).StartsWith("general", StringComparison.OrdinalIgnoreCase) ||
+                                   !Path.GetFileName(path).EndsWith(".bat", StringComparison.OrdinalIgnoreCase) ||
+                                   !File.Exists(path)))
+            throw new InvalidOperationException("Для проверки выбрана стратегия вне пакета zapret.");
 
+        ZapretConnectivityTester.EnsureCurlAvailable();
         EnsureZapretCanBeTested();
+        var targets = ZapretConnectivityTester.LoadTargets(folder);
+        var completedProbeCount = 0;
+        var totalProbeCount = (ZapretConnectivityTester.CountProbeOperations(targets) + 1) * strategies.Length;
+        var progressWriteLock = new object();
         var testedCount = 0;
-        string? recommendedPath = null;
-        var progress = new ZapretTestProgress(null, "starting", 0, strategies.Length, EmptyTargetResults(),
-            $"Подготовка проверки {strategies.Length} стратегий.");
+        var candidates = new List<(string Path, ZapretConnectivitySummary Summary, YouTubeSpeedTestMeasurement YouTubeSpeed)>();
+        var failures = new List<string>();
+        var strategyResults = new List<ZapretTestStrategyResult>();
+        var progress = new ZapretTestProgress(null, "starting", 0, strategies.Length, [], 0, 0, 0, 0,
+            "Подготовка проверки.",
+            CompletedProbeCount: completedProbeCount,
+            TotalProbeCount: totalProbeCount);
         WriteZapretTestProgress(progressPath, progress);
 
         foreach (var strategyPath in strategies)
         {
             EnsureZapretCanBeTested();
             var strategyName = Path.GetFileNameWithoutExtension(strategyPath);
-            var targetResults = EmptyTargetResults();
-            Process? winws = null;
-            var passed = false;
+            Process? batchProcess = null;
+            ZapretConnectivitySummary? summary = null;
+            YouTubeSpeedTestMeasurement? youtubeSpeed = null;
             string? failure = null;
-            progress = new ZapretTestProgress(strategyPath, "starting", testedCount + 1, strategies.Length, targetResults,
-                $"Запускаю временно {strategyName}.", recommendedPath);
+            progress = new ZapretTestProgress(strategyPath, "starting", testedCount + 1, strategies.Length, [], 0, 0, 0, 0,
+                $"Запускаю временно {strategyName}.",
+                CompletedProbeCount: completedProbeCount,
+                TotalProbeCount: totalProbeCount);
             WriteZapretTestProgress(progressPath, progress);
 
             try
             {
-                var executable = Path.GetFullPath(Path.Combine(folder, "bin", "winws.exe"));
-                var startInfo = new ProcessStartInfo(executable)
-                {
-                    Arguments = BuildStrategyArguments(strategyPath, folder),
-                    WorkingDirectory = folder,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                winws = Process.Start(startInfo) ?? throw new InvalidOperationException("Не удалось запустить winws.exe.");
-                Thread.Sleep(TimeSpan.FromSeconds(2));
-                if (winws.HasExited)
-                    throw new InvalidOperationException($"winws.exe завершился с кодом {winws.ExitCode}.");
-
-                progress = progress with { Phase = "checking", Message = $"Проверяю сайты через {strategyName}…" };
+                batchProcess = StartZapretTestBatch(strategyPath, folder);
+                progress = progress with { Phase = "checking", Message = "Проверяю соединение." };
                 WriteZapretTestProgress(progressPath, progress);
-                (string Name, string Url)[] targetChecks =
-                [
-                    ("Discord", "https://discord.com"),
-                    ("YouTube", "https://www.youtube.com"),
-                    ("Google", "https://www.google.com")
-                ];
-                var results = new List<(string Name, bool Reachable)>(targetChecks.Length);
-                foreach (var target in targetChecks)
+                summary = ZapretConnectivityTester.CheckTargetsAsync(targets, probeCompleted: () =>
                 {
-                    if (winws.HasExited) break;
-
-                    var reachable = ProbeZapretTargetAsync(target.Url).GetAwaiter().GetResult();
-                    results.Add((target.Name, reachable));
-                    targetResults[target.Name] = reachable;
+                    lock (progressWriteLock)
+                    {
+                        completedProbeCount++;
+                        progress = progress with { CompletedProbeCount = completedProbeCount };
+                        WriteZapretTestProgress(progressPath, progress);
+                    }
+                }).GetAwaiter().GetResult();
+                youtubeSpeed = RequestYouTubeSpeedTest(progressPath, progress);
+                lock (progressWriteLock)
+                {
+                    completedProbeCount++;
                     progress = progress with
                     {
-                        Targets = new Dictionary<string, bool?>(targetResults),
-                        Message = $"{strategyName}: проверка {target.Name} завершена."
+                        Phase = "youtube-speed-scored",
+                        YouTubeSpeedRequestId = null,
+                        YouTubeSpeedMbps = youtubeSpeed.Mbps,
+                        YouTubeSpeedError = youtubeSpeed.Error,
+                        CompletedProbeCount = completedProbeCount,
+                        Message = youtubeSpeed.Mbps is > 0 and double mbps
+                            ? $"YouTube: {YouTubeSpeedTestMeasurement.FormatMbps(mbps)} Мбит/с."
+                            : $"Скорость YouTube не измерена. {youtubeSpeed.Error}"
                     };
                     WriteZapretTestProgress(progressPath, progress);
-                }
-
-                passed = results.Count == targetChecks.Length && results.All(result => result.Reachable) && !winws.HasExited;
-                if (!passed)
-                {
-                    if (winws.HasExited)
-                        failure = $"winws.exe завершился во время проверки с кодом {winws.ExitCode}.";
-                    else
-                    {
-                        var failedTargets = results.Where(result => !result.Reachable).Select(result => result.Name);
-                        failure = $"Нет ответа от: {string.Join(", ", failedTargets)}.";
-                    }
                 }
             }
             catch (Exception error)
@@ -706,48 +828,351 @@ public static class AdminCommandRouter
             }
             finally
             {
-                if (winws is not null)
+                try { StopZapretTestBatch(folder, batchProcess); }
+                catch (Exception error)
                 {
-                    try
-                    {
-                        if (!winws.HasExited)
-                        {
-                            try { winws.Kill(entireProcessTree: true); }
-                            catch (InvalidOperationException) when (winws.HasExited) { }
-                            if (!winws.WaitForExit(10_000))
-                                throw new TimeoutException($"Не удалось остановить временную стратегию {strategyName}.");
-                        }
-                    }
-                    finally { winws.Dispose(); }
+                    failure = error.Message;
+                    summary = null;
                 }
+                batchProcess?.Dispose();
             }
+
+            if (candidateOnly && ZapretConnectivityTester.ShouldRetryFullSweep(
+                    summary,
+                    youtubeSpeed ?? YouTubeSpeedTestMeasurement.Failed("Скорость YouTube не измерена.")))
+                return RunZapretStrategyTestSweep(folder, progressPath);
 
             testedCount++;
-            if (passed)
+            if (summary is not null)
             {
-                recommendedPath = Path.GetFullPath(strategyPath);
-                progress = new ZapretTestProgress(strategyPath, "recommended", testedCount, strategies.Length,
-                    new Dictionary<string, bool?>(targetResults), $"Все сайты доступны. Рекомендуем {strategyName}.", recommendedPath);
-                WriteZapretTestProgress(progressPath, progress);
-                break;
+                candidates.Add((Path.GetFullPath(strategyPath), summary, youtubeSpeed ?? YouTubeSpeedTestMeasurement.Failed("Скорость YouTube не измерена.")));
+                strategyResults.Add(new ZapretTestStrategyResult(
+                    Path.GetFullPath(strategyPath), "scored", summary.HttpPassed, summary.HttpTotal,
+                    summary.PingPassed, summary.PingTotal, youtubeSpeed?.Mbps, youtubeSpeed?.Error));
+                progress = new ZapretTestProgress(strategyPath, "scored", testedCount, strategies.Length,
+                    summary.Groups, summary.HttpPassed, summary.HttpTotal, summary.PingPassed, summary.PingTotal,
+                    $"{strategyName}: YouTube {(youtubeSpeed?.Mbps is > 0 and double speedMbps ? YouTubeSpeedTestMeasurement.FormatMbps(speedMbps) : "не измерена")}; HTTP/TLS {summary.HttpPassed}/{summary.HttpTotal}; ping {summary.PingPassed}/{summary.PingTotal}.",
+                    CompletedProbeCount: completedProbeCount,
+                    TotalProbeCount: totalProbeCount,
+                    YouTubeSpeedMbps: youtubeSpeed?.Mbps,
+                    YouTubeSpeedError: youtubeSpeed?.Error);
             }
-
-            progress = new ZapretTestProgress(strategyPath, "failed", testedCount, strategies.Length,
-                new Dictionary<string, bool?>(targetResults), $"{strategyName} не прошла проверку. {failure}");
+            else
+            {
+                var failureMessage = string.IsNullOrWhiteSpace(failure) ? "причина не указана" : failure;
+                failures.Add($"{strategyName}: {failureMessage}");
+                strategyResults.Add(new ZapretTestStrategyResult(Path.GetFullPath(strategyPath), "failed", 0, 0, 0, 0));
+                progress = new ZapretTestProgress(strategyPath, "failed", testedCount, strategies.Length, [], 0, 0, 0, 0,
+                    $"Не удалось проверить {strategyName}. {failure}",
+                    CompletedProbeCount: completedProbeCount,
+                    TotalProbeCount: totalProbeCount);
+            }
             WriteZapretTestProgress(progressPath, progress);
         }
 
+        var bestCandidate = candidates.FirstOrDefault();
+        foreach (var candidate in candidates.Skip(1))
+            if (ZapretConnectivityTester.CompareScores(candidate.Summary, bestCandidate.Summary,
+                    candidate.YouTubeSpeed.Mbps, bestCandidate.YouTubeSpeed.Mbps) > 0)
+                bestCandidate = candidate;
+
+        var recommendedPath = candidates.Count == 0 ? null : bestCandidate.Path;
+        var bestSummary = candidates.Count == 0 ? null : bestCandidate.Summary;
+        var bestYouTubeSpeed = candidates.Count == 0 ? null : bestCandidate.YouTubeSpeed;
+        var bestStrategyName = candidates.Count == 0 ? null : Path.GetFileNameWithoutExtension(recommendedPath);
+        progress = new ZapretTestProgress(null, "completed", testedCount, strategies.Length,
+            bestSummary?.Groups ?? [], bestSummary?.HttpPassed ?? 0, bestSummary?.HttpTotal ?? 0,
+            bestSummary?.PingPassed ?? 0, bestSummary?.PingTotal ?? 0,
+            recommendedPath is null
+                ? $"Не удалось проверить ни одну стратегию. Проверено: {testedCount} из {strategies.Length}. {failures.FirstOrDefault()}"
+                : candidateOnly
+                    ? $"Дополнительная проверка {bestStrategyName} завершена: YouTube {(bestYouTubeSpeed!.Mbps is > 0 and double candidateMbps ? YouTubeSpeedTestMeasurement.FormatMbps(candidateMbps) : "не измерена")} Мбит/с; HTTP/TLS {bestSummary!.HttpPassed}/{bestSummary.HttpTotal}, ping {bestSummary.PingPassed}/{bestSummary.PingTotal}. {bestYouTubeSpeed.Error}"
+                    : bestYouTubeSpeed?.Mbps is > 0 and double bestMbps
+                        ? $"Лучшая скорость YouTube: {bestStrategyName} — {YouTubeSpeedTestMeasurement.FormatMbps(bestMbps)} Мбит/с; HTTP/TLS {bestSummary!.HttpPassed}/{bestSummary.HttpTotal}, ping {bestSummary.PingPassed}/{bestSummary.PingTotal}. Ошибок запуска: {failures.Count}."
+                        : $"Скорость YouTube не измерена ({bestYouTubeSpeed?.Error}). Рекомендация по доступности: {bestStrategyName} — HTTP/TLS {bestSummary!.HttpPassed}/{bestSummary.HttpTotal}, ping {bestSummary.PingPassed}/{bestSummary.PingTotal}.",
+            recommendedPath,
+            Completed: true,
+            CompletedProbeCount: completedProbeCount,
+            TotalProbeCount: totalProbeCount,
+            StrategyResults: strategyResults,
+            YouTubeSpeedMbps: bestYouTubeSpeed?.Mbps,
+            YouTubeSpeedError: bestYouTubeSpeed?.Error);
+        WriteZapretTestProgress(progressPath, progress);
+        return recommendedPath;
+    }
+
+    private static YouTubeSpeedTestMeasurement RequestYouTubeSpeedTest(string progressPath, ZapretTestProgress progress)
+    {
+        var requestId = Guid.NewGuid().ToString("N");
+        var responsePath = RequireYouTubeSpeedReplyPath(progressPath, requestId);
         progress = progress with
         {
-            Phase = "completed",
-            StrategyIndex = testedCount,
-            Message = recommendedPath is null
-                ? $"Подходящая стратегия не найдена. Проверено: {testedCount} из {strategies.Length}."
-                : $"Рекомендуемая стратегия: {Path.GetFileNameWithoutExtension(recommendedPath)}. Проверка завершена.",
-            RecommendedPath = recommendedPath,
-            Completed = true
+            Phase = "youtube-speed-check",
+            YouTubeSpeedRequestId = requestId,
+            YouTubeSpeedMbps = null,
+            YouTubeSpeedError = null,
+            Message = $"Измеряю скорость YouTube для {Path.GetFileNameWithoutExtension(progress.StrategyPath)} без звука."
         };
         WriteZapretTestProgress(progressPath, progress);
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(120);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (File.Exists(responsePath))
+            {
+                var reply = JsonSerializer.Deserialize<YouTubeSpeedTestReply>(File.ReadAllText(responsePath));
+                File.Delete(responsePath);
+                if (reply is null || !reply.RequestId.Equals(requestId, StringComparison.OrdinalIgnoreCase))
+                    return YouTubeSpeedTestMeasurement.Failed("Получен некорректный ответ проверки YouTube.");
+                return reply.Measurement;
+            }
+            Thread.Sleep(100);
+        }
+
+        return YouTubeSpeedTestMeasurement.Failed("Основное окно не ответило на запрос проверки скорости YouTube за 120 секунд.");
+    }
+
+    internal static string RequireYouTubeSpeedReplyPath(string progressPath, string requestId)
+    {
+        var validatedProgressPath = RequireZapretTestProgressPath(progressPath);
+        if (!Guid.TryParseExact(requestId, "N", out _))
+            throw new InvalidOperationException("Недопустимый идентификатор проверки скорости YouTube.");
+        return validatedProgressPath + "." + requestId + ".youtube.json";
+    }
+
+    private static void AutoConnectZapret(string folder, string progressPath, string strategyMode, string requestedStrategyPath, string runtimeMode)
+    {
+        if (runtimeMode is not ("service" or "manual"))
+            throw new InvalidOperationException("Неизвестный режим запуска zapret.");
+        var previousImagePath = GetZapretServiceImagePath();
+        var previousServiceState = QueryZapretServiceState();
+        var wasRunning = previousServiceState is not null and not "STOPPED" and not "STOP_PENDING";
+        var previousManualStrategyPath = FindRunningManualStrategyPath(folder);
+        var executable = Path.GetFullPath(Path.Combine(folder, "bin", "winws.exe"));
+        if (!wasRunning && IsZapretProcessRunning(executable) && previousManualStrategyPath is null)
+            throw new InvalidOperationException("Не удалось определить активную ручную стратегию zapret. Остановите её вручную и повторите подключение.");
+        string? previousStrategyPath = null;
+        int? previousServiceStartType = null;
+        if (!string.IsNullOrWhiteSpace(previousImagePath))
+        {
+            var serviceIsManaged = ServiceBelongsToSelectedOrNetShiftPackage(previousImagePath, folder);
+            if (serviceIsManaged) previousServiceStartType = GetZapretServiceStartType();
+            if (!serviceIsManaged && (wasRunning || runtimeMode == "service"))
+                throw new InvalidOperationException("Служба zapret установлена из другого пакета. NetShift не будет её останавливать или заменять.");
+            using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\zapret");
+            var name = key?.GetValue("zapret-discord-youtube") as string;
+            var imageMatch = Regex.Match(previousImagePath, "^\\s*\\\"(?<path>[^\\\"]*winws\\.exe)\\\"|^\\s*(?<path>[^\\s]*winws\\.exe)", RegexOptions.IgnoreCase);
+            if (!string.IsNullOrWhiteSpace(name) && imageMatch.Success)
+            {
+                var packageFolder = Path.GetDirectoryName(Path.GetDirectoryName(imageMatch.Groups["path"].Value));
+                if (packageFolder is not null) previousStrategyPath = Path.GetFullPath(Path.Combine(packageFolder, name + ".bat"));
+            }
+        }
+        if (wasRunning && (string.IsNullOrWhiteSpace(previousStrategyPath) || !File.Exists(previousStrategyPath)))
+            throw new InvalidOperationException("Не удалось определить стратегию работающей службы zapret. Остановите её вручную и повторите подключение.");
+
+        if (wasRunning)
+        {
+            StopZapretService(folder);
+            WaitForServiceState("zapret", "STOPPED");
+        }
+        else if (previousServiceState == "STOP_PENDING")
+        {
+            WaitForServiceState("zapret", "STOPPED");
+        }
+        try
+        {
+            StopManualZapretProcesses(folder);
+            var isSavedAutoCandidate = strategyMode.Equals("auto-ranked", StringComparison.OrdinalIgnoreCase);
+            var bestPath = isSavedAutoCandidate
+                ? RunZapretStrategyTestSweep(folder, progressPath, [Path.GetFullPath(requestedStrategyPath)], candidateOnly: true)
+                : RunZapretStrategyTestSweep(folder, progressPath);
+            if (string.IsNullOrWhiteSpace(bestPath))
+                throw new InvalidOperationException("Не удалось проверить ни одну стратегию zapret.");
+
+            var selectedPath = strategyMode.Equals("auto", StringComparison.OrdinalIgnoreCase) || isSavedAutoCandidate
+                ? bestPath
+                : Path.GetFullPath(requestedStrategyPath);
+            if (!Path.GetDirectoryName(selectedPath)!.Equals(Path.GetFullPath(folder), StringComparison.OrdinalIgnoreCase) ||
+                !Path.GetFileName(selectedPath).StartsWith("general", StringComparison.OrdinalIgnoreCase) ||
+                !File.Exists(selectedPath))
+                throw new InvalidOperationException("Выбранная стратегия не принадлежит установленному пакету zapret.");
+
+            if (runtimeMode == "service")
+            {
+                InstallZapretService(selectedPath);
+                WaitForServiceState("zapret", "RUNNING");
+            }
+            else
+            {
+                var serviceImagePath = GetZapretServiceImagePath();
+                if (!string.IsNullOrWhiteSpace(serviceImagePath) && ServiceBelongsToSelectedOrNetShiftPackage(serviceImagePath, folder))
+                    SetZapretServiceToDemandIfAutomatic();
+                StartBatch(selectedPath);
+            }
+        }
+        catch (Exception error)
+        {
+            if (wasRunning && !string.IsNullOrWhiteSpace(previousStrategyPath) && File.Exists(previousStrategyPath))
+            {
+                try
+                {
+                    if (QueryZapretServiceState() is null)
+                        InstallZapretService(previousStrategyPath);
+                    else if (QueryZapretServiceState() != "RUNNING")
+                        RunSc(["start", "zapret"]);
+                    WaitForServiceState("zapret", "RUNNING");
+                }
+                catch (Exception restoreError)
+                {
+                    throw new AggregateException("Не удалось подключить новую стратегию и восстановить прежнюю службу zapret.", error, restoreError);
+                }
+            }
+            if (previousServiceStartType is not null && GetZapretServiceImagePath() is not null)
+            {
+                try { SetZapretServiceStartType(previousServiceStartType.Value); }
+                catch (Exception restoreError)
+                {
+                    throw new AggregateException("Не удалось восстановить тип запуска прежней службы zapret.", error, restoreError);
+                }
+            }
+            if (previousManualStrategyPath is not null && File.Exists(previousManualStrategyPath))
+            {
+                try { StartBatch(previousManualStrategyPath); }
+                catch (Exception restoreError)
+                {
+                    throw new AggregateException("Не удалось подключить новую стратегию и восстановить прежний ручной запуск zapret.", error, restoreError);
+                }
+            }
+            throw;
+        }
+    }
+
+    private static string? FindRunningManualStrategyPath(string folder)
+    {
+        var executable = Path.GetFullPath(Path.Combine(folder, "bin", "winws.exe"));
+        foreach (var process in Process.GetProcessesByName("winws"))
+        {
+            using (process)
+            {
+                try
+                {
+                    var imagePath = process.MainModule?.FileName;
+                    if (string.IsNullOrWhiteSpace(imagePath) || !Path.GetFullPath(imagePath).Equals(executable, StringComparison.OrdinalIgnoreCase)) continue;
+                    const string prefix = "zapret: ";
+                    var title = process.MainWindowTitle.Trim();
+                    if (!title.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    var strategyPath = Path.Combine(folder, title[prefix.Length..] + ".bat");
+                    if (File.Exists(strategyPath)) return Path.GetFullPath(strategyPath);
+                }
+                catch (System.ComponentModel.Win32Exception) { }
+                catch (InvalidOperationException) { }
+            }
+        }
+        return null;
+    }
+
+    private static void StopManualZapretProcesses(string folder)
+    {
+        var executable = Path.GetFullPath(Path.Combine(folder, "bin", "winws.exe"));
+        foreach (var process in Process.GetProcessesByName("winws"))
+        {
+            using (process)
+            {
+                string? imagePath;
+                try { imagePath = process.MainModule?.FileName; }
+                catch (System.ComponentModel.Win32Exception) { continue; }
+                catch (InvalidOperationException) { continue; }
+                if (string.IsNullOrWhiteSpace(imagePath) || !Path.GetFullPath(imagePath).Equals(executable, StringComparison.OrdinalIgnoreCase)) continue;
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(5000);
+            }
+        }
+        if (IsZapretProcessRunning(executable))
+            throw new InvalidOperationException("Не удалось остановить работающий winws.exe из выбранного пакета.");
+    }
+
+    private static int? GetZapretServiceStartType()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\zapret");
+        return key?.GetValue("Start") is int value ? value : null;
+    }
+
+    private static void SetZapretServiceToDemandIfAutomatic()
+    {
+        if (GetZapretServiceStartType() == 2)
+            RunSc(["config", "zapret", "start=", "demand"]);
+    }
+
+    private static void SetZapretServiceStartType(int startType)
+    {
+        var startMode = startType switch
+        {
+            2 => "auto",
+            3 => "demand",
+            4 => "disabled",
+            _ => null
+        };
+        if (startMode is not null) RunSc(["config", "zapret", "start=", startMode]);
+    }
+
+    private static Process StartZapretTestBatch(string strategyPath, string folder)
+    {
+        var executable = Path.GetFullPath(Path.Combine(folder, "bin", "winws.exe"));
+        var startInfo = new ProcessStartInfo("cmd.exe")
+        {
+            Arguments = $"/c \"{strategyPath}\"",
+            WorkingDirectory = folder,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        startInfo.Environment["NO_UPDATE_CHECK"] = "1";
+        var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Не удалось запустить выбранный .bat.");
+
+        for (var attempt = 0; attempt < 25; attempt++)
+        {
+            if (IsZapretProcessRunning(executable))
+            {
+                Thread.Sleep(300);
+                return process;
+            }
+            Thread.Sleep(200);
+        }
+
+        var exitCode = process.HasExited ? $" Код завершения сценария: {process.ExitCode}." : string.Empty;
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+        process.Dispose();
+        throw new InvalidOperationException("Оригинальный сценарий не запустил winws.exe из выбранного пакета за 5 секунд." + exitCode);
+    }
+
+    private static void StopZapretTestBatch(string folder, Process? batchProcess)
+    {
+        if (batchProcess is not null && !batchProcess.HasExited)
+        {
+            try { batchProcess.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) when (batchProcess.HasExited) { }
+            if (!batchProcess.WaitForExit(10_000))
+                throw new TimeoutException("Не удалось завершить командный сценарий тестируемой стратегии.");
+        }
+
+        var executable = Path.GetFullPath(Path.Combine(folder, "bin", "winws.exe"));
+        foreach (var process in Process.GetProcessesByName("winws"))
+        {
+            using (process)
+            {
+                string? runningPath;
+                try { runningPath = process.MainModule?.FileName; }
+                catch { continue; }
+                if (string.IsNullOrWhiteSpace(runningPath) ||
+                    !Path.GetFullPath(runningPath).Equals(executable, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (process.HasExited) { }
+                if (!process.WaitForExit(10_000))
+                    throw new TimeoutException("Не удалось остановить временный winws.exe после проверки.");
+            }
+        }
     }
 
     private static void EnsureZapretCanBeTested()
@@ -768,24 +1193,6 @@ public static class AdminCommandRouter
                     : $"Уже работает winws.exe ({path}). Остановите активную стратегию перед проверкой списка.");
             }
         }
-    }
-
-    private static Dictionary<string, bool?> EmptyTargetResults() => new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["Discord"] = null,
-        ["YouTube"] = null,
-        ["Google"] = null
-    };
-
-    private static async Task<bool> ProbeZapretTargetAsync(string url)
-    {
-        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(7) };
-        try
-        {
-            using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
-            return true;
-        }
-        catch { return false; }
     }
 
     private static string RequireZapretTestProgressPath(string path)

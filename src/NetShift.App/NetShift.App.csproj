@@ -1,22 +1,26 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>NetShift.App</RootNamespace>
     <AssemblyName>NetShift</AssemblyName>
-    <Version>0.3.057</Version>
+    <Version>0.3.091</Version>
     <ApplicationIcon>Assets\NetShift.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup Condition="'$(NetShiftUpdateRepository)' != ''">
     <AssemblyMetadata Include="NetShiftUpdateRepository" Value="$(NetShiftUpdateRepository)" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4258.31" />
+  </ItemGroup>
+  <ItemGroup>
     <Resource Include="Assets\NetShift.ico" />
     <Resource Include="Assets\NetShift.png" />
+    <Resource Include="Assets\BasicPowerButtons.png" />
   </ItemGroup>
   <ItemGroup Condition="'$(NetShiftDnsServicePath)' != '' and Exists('$(NetShiftDnsServicePath)')">
     <EmbeddedResource Include="$(NetShiftDnsServicePath)" LogicalName="NetShift.App.Payload.NetShift.DnsService.exe" />
